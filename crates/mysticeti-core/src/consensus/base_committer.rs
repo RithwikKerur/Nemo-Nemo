@@ -273,6 +273,57 @@ impl BaseCommitter {
         false
     }
 
+    
+    fn enough_leader_support_random_network(
+        &self,
+        decision_round: RoundNumber,
+        leader_block: &Data<StatementBlock>,
+    ) -> bool {
+        use rand::prelude::SliceRandom;
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+        use std::collections::HashSet;
+    
+        let authorities: Vec<_> = self.committee.authorities().collect();
+        let total_authorities = authorities.len();
+        let subset_size = (total_authorities + 1) / 2;
+    
+        let mut rng = StdRng::seed_from_u64(decision_round.into());
+        let mut required_authorities: HashSet<_> = authorities
+            .choose_multiple(&mut rng, subset_size)
+            .cloned()
+            .collect();
+    
+        let decision_blocks = self.block_store.get_blocks_by_round(decision_round);
+    
+        for block in &decision_blocks {
+            let authority = block.reference().authority;
+    
+            if required_authorities.contains(&authority)
+                && self.block_store.linked(block, leader_block)
+            {
+                required_authorities.remove(&authority);
+                if required_authorities.is_empty() {
+                    break;
+                }
+            }
+        }
+        let success = required_authorities.is_empty();
+        if success {
+            tracing::debug!(
+                "[{self}] All {subset_size} selected authorities for round {decision_round} support leader {leader_block:?}"
+            );
+        } else {
+            tracing::debug!(
+                "[{self}] Missing support from {:?} for leader {:?}",
+                required_authorities,
+                leader_block
+            );
+        }
+    
+        success
+    }
+
     /// Apply the indirect decision rule to the specified leader to see whether we can indirect-commit
     /// or indirect-skip it.
     #[tracing::instrument(skip_all, fields(leader = %format_authority_round(leader, leader_round)))]
@@ -329,7 +380,7 @@ impl BaseCommitter {
         debug_assert!(leader_blocks.len() <= 1, "No Byzantine behavior expected");
         let mut leaders_with_enough_support: Vec<_> = leader_blocks
             .into_iter()
-            .filter(|l| self.enough_leader_support(decision_round, l))
+            .filter(|l| self.enough_leader_support_random_network(decision_round, l))
             .map(LeaderStatus::Commit)
             .collect();
 
