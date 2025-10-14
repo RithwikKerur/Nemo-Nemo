@@ -178,15 +178,29 @@ impl BaseCommitter {
         debug_assert!(leader_blocks.len() <= 1, "No Byzantine behavior expected");
 
         for leader_block in leader_blocks {
-            if self.block_store.linked(anchor, &leader_block) {
-                tracing::trace!(
-                    "[{self}] Leader {leader} at round {leader_round} is linked to anchor {anchor:?}"
-                );
-                return LeaderStatus::Commit(leader_block);
+            let voting_round = leader_round + self.options.wave_length;
+            let voting_blocks = self.block_store.get_blocks_by_round(voting_round);
+            let linked_blocks: Vec<_> = voting_blocks
+                .iter()
+                .filter(|&voting_block| self.block_store.linked(voting_block, &leader_block))
+                .collect();
+            let mut stake_aggregator = StakeAggregator::<QuorumThreshold>::new();
+            for block in &linked_blocks {
+                // For each block that was linked to the leader, check if it's ALSO linked to the anchor.
+                if self.block_store.linked(anchor, block) {
+                    let voter = block.reference().authority;
+                    // Add the voter's stake. If it reaches a quorum, we're done.
+                    if stake_aggregator.add(voter, &self.committee) {
+                        tracing::trace!(
+                            "[{self}] Leader {leader} at round {leader_round} is certified by anchor {anchor:?} via a quorum of links"
+                        );
+                        return LeaderStatus::Commit(leader_block);
+                    }
+                }
             }
         }
         tracing::trace!(
-            "[{self}] Leader {leader} at round {leader_round} is NOT linked to anchor {anchor:?}"
+            "[{self}] {anchor:?} does not have F+1 links to the Leader {leader} at round {leader_round}"
         );
         LeaderStatus::Skip(leader, leader_round)
 
@@ -224,25 +238,21 @@ impl BaseCommitter {
         // }
     }
 
-    /// Check whether the specified leader has enough blames (that is, 2f+1 non-votes) to be
+    /// Check whether the specified leader has enough blames (that is, f+1 non-votes in round r+2) to be
     /// directly skipped.
-    fn enough_leader_blame(&self, voting_round: RoundNumber, leader: AuthorityIndex) -> bool {
+    fn enough_leader_blame(&self, voting_round: RoundNumber, leader: AuthorityIndex, leader_block: &Data<StatementBlock>) -> bool {
         let voting_blocks = self.block_store.get_blocks_by_round(voting_round);
 
-        let mut blame_stake_aggregator = StakeAggregator::<AllThreshold>::new();
+        let mut blame_stake_aggregator = StakeAggregator::<QuorumThreshold>::new();
         for voting_block in &voting_blocks {
             let voter = voting_block.reference().authority;
-            if voting_block
-                .includes()
-                .iter()
-                .all(|include| include.authority != leader)
-            {
+            if !self.block_store.linked(voting_block, leader_block) {
                 tracing::trace!(
                     "[{self}] {voting_block:?} is a blame for leader {}",
-                    format_authority_round(leader, voting_round - 1)
-                );
+                    format_authority_round(leader, voting_round - 2)
+                    );
                 if blame_stake_aggregator.add(voter, &self.committee) {
-                    return true;
+                    return true; // A quorum of blame has been reached
                 }
             }
         }
@@ -284,7 +294,7 @@ impl BaseCommitter {
     ) -> LeaderStatus {
         // The anchor is the first committed leader with round higher than the decision round of the
         // target leader. We must stop the iteration upon encountering an undecided leader.
-        let anchors = leaders.filter(|x| leader_round + self.options.wave_length <= x.round());
+        let anchors = leaders.filter(|x| leader_round + self.options.wave_length < x.round());
 
         for anchor in anchors {
             tracing::trace!(
@@ -313,9 +323,19 @@ impl BaseCommitter {
     ) -> LeaderStatus {
         // Check whether the leader has enough blame. That is, whether there are 2f+1 non-votes
         // for that leader (which ensure there will never be a certificate for that leader).
-        let voting_round = leader_round + 1;
-        if self.enough_leader_blame(voting_round, leader) {
-            return LeaderStatus::Skip(leader, leader_round);
+        let voting_round = leader_round + 2;
+        let leader_blocks = self
+            .block_store
+            .get_blocks_at_authority_round(leader, leader_round);
+        debug_assert!(leader_blocks.len() <= 1, "No Byzantine behavior expected");
+
+
+        if let Some(leader_block) = leader_blocks.first() {
+            // A leader block was found, so now we check for blame.
+            if self.enough_leader_blame(voting_round, leader_round, leader_block) {
+                // If there's enough blame, we return Skip and exit the function.
+                return LeaderStatus::Skip(leader, leader_round);
+            }
         }
 
         // Check whether the leader(s) has enough support. That is, whether there are 2f+1
@@ -323,10 +343,7 @@ impl BaseCommitter {
         // (created by Byzantine leaders).
         let wave = self.wave_number(leader_round);
         let decision_round = self.decision_round(wave);
-        let leader_blocks = self
-            .block_store
-            .get_blocks_at_authority_round(leader, leader_round);
-        debug_assert!(leader_blocks.len() <= 1, "No Byzantine behavior expected");
+        
         let mut leaders_with_enough_support: Vec<_> = leader_blocks
             .into_iter()
             .filter(|l| self.enough_leader_support(decision_round, l))
