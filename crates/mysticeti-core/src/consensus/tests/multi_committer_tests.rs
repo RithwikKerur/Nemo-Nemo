@@ -257,7 +257,7 @@ fn no_leader() {
         .map(|authority| (authority, references.clone()));
     let references = build_dag_layer(connections.collect(), &mut block_writer);
 
-    let decision_round_1 = 2 * wave_length - 1;
+    let decision_round_1 = 2 * wave_length;
     build_dag(
         &committee,
         &mut block_writer,
@@ -322,7 +322,7 @@ fn direct_skip() {
         .collect();
 
     // Add enough blocks to reach the decision round of wave 1.
-    let decision_round_1 = 2 * wave_length - 1;
+    let decision_round_1 = 2 * wave_length;
     build_dag(
         &committee,
         &mut block_writer,
@@ -373,52 +373,53 @@ fn indirect_commit() {
     let committee = committee(3);
     let wave_length = DEFAULT_WAVE_LENGTH;
     let number_of_leaders = committee.quorum_threshold() as usize;
-
     let mut block_writer = TestBlockWriter::new(&committee);
 
-    // Add enough blocks to reach the leaders of wave 1.
+    // Add enough blocks to reach the 1st leader.
     let leader_round_1 = wave_length;
     let references_1 = build_dag(&committee, &mut block_writer, None, leader_round_1);
-
-    // Filter out the first leader of wave 1.
-    let references_without_leader_1: Vec<_> = references_1
-        .iter()
-        .cloned()
-        .filter(|x| x.authority != committee.elect_leader(leader_round_1))
+    let leader = committee.elect_leader(leader_round_1);
+    // 1. `references_with_leader`: Includes the leader from round 1.
+    // 2. `references_without_leader`: Excludes the leader from round 1.
+    let references_with_leader = references_1.clone();
+    let references_without_leader: Vec<_> = references_1
+        .into_iter()
+        .filter(|x| x.authority != leader)
         .collect();
 
-    // Only one validator vote for the that leader.
     let mut references_2 = Vec::new();
+    let quorum_size = committee.quorum_threshold() as usize;
 
-    let connections_with_leader_1 = committee
-        .authorities()
-        .take(1)
-        .map(|authority| (authority, references_1.clone()))
-        .collect();
-    let references_with_votes_for_leader_1 =
-        build_dag_layer(connections_with_leader_1, &mut block_writer);
-    references_2.extend(references_with_votes_for_leader_1);
+    // A QUORUM of validators votes FOR the leader.
+    let pro_leader_votes = build_dag_layer(
+        committee
+            .authorities()
+            .take(quorum_size)
+            .map(|authority| (authority, references_with_leader.clone()))
+            .collect(),
+        &mut block_writer,
+    );
+    references_2.extend(pro_leader_votes);
 
-    let connections_without_leader_1 = committee
-        .authorities()
-        .skip(1)
-        .take((committee.quorum_threshold() - 1) as usize)
-        .map(|authority| (authority, references_without_leader_1.clone()))
-        .collect();
-    let references_without_votes_for_leader_1 =
-        build_dag_layer(connections_without_leader_1, &mut block_writer);
-    references_2.extend(references_without_votes_for_leader_1);
+    // The rest of the validators vote AGAINST the leader.
+    let anti_leader_votes = build_dag_layer(
+        committee
+            .authorities()
+            .skip(quorum_size)
+            .map(|authority| (authority, references_without_leader.clone()))
+            .collect(),
+        &mut block_writer,
+    );
+    references_2.extend(anti_leader_votes);
 
-    // Add enough blocks to decide the 2nd leader.
-    let decision_round_2 = 3 * wave_length - 1;
+    // Add enough blocks to reach the decision round.
+    let decision_round_2 = leader_round_1 + 2 * wave_length;
     build_dag(
         &committee,
         &mut block_writer,
         Some(references_2),
         decision_round_2,
     );
-
-    // Ensure we commit the 1st leader.
     let committer = UniversalCommitterBuilder::new(
         committee.clone(),
         block_writer.into_block_store(),
@@ -431,14 +432,14 @@ fn indirect_commit() {
     let last_committed = BlockReference::new_test(0, 0);
     let sequence = committer.try_commit(last_committed);
     tracing::info!("Commit sequence: {sequence:?}");
-    assert_eq!(sequence.len(), 2 * number_of_leaders);
-
-    let leader_round = wave_length;
-    let leader = committee.elect_leader(leader_round);
+    
+    // The first decision should be to commit the leader.
+    assert_eq!(sequence.len(), 2*number_of_leaders);
     if let LeaderStatus::Commit(ref block) = sequence[0] {
         assert_eq!(block.author(), leader);
+        assert_eq!(block.round(), leader_round_1);
     } else {
-        panic!("Expected a committed leader")
+        panic!("Expected the first leader to be committed, but got {:?}", sequence[0])
     };
 }
 
