@@ -273,8 +273,7 @@ fn direct_skip() {
 #[test]
 #[tracing_test::traced_test]
 fn indirect_commit() {
-    // Using 4 authorities makes the quorum threshold (3) clearer than with 3 authorities (quorum 3)
-    let committee = committee(4);
+    let committee = committee(3);
     let wave_length = DEFAULT_WAVE_LENGTH;
 
     let mut block_writer = TestBlockWriter::new(&committee);
@@ -337,7 +336,7 @@ fn indirect_commit() {
     tracing::info!("Commit sequence: {sequence:?}");
     
     // The first decision should be to commit the leader.
-    assert!(!sequence.is_empty(), "Commit sequence should not be empty");
+    assert_eq!(sequence.len(), 2);
     if let LeaderStatus::Commit(ref block) = sequence[0] {
         assert_eq!(block.author(), leader);
         assert_eq!(block.round(), leader_round_1);
