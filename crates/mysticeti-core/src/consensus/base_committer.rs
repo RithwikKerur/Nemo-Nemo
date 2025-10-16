@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt::Display, sync::Arc};
+use std::{collections::HashSet, fmt::Display, sync::Arc};
 
 use super::{LeaderStatus, DEFAULT_WAVE_LENGTH};
 use crate::{
@@ -240,23 +240,38 @@ impl BaseCommitter {
 
     /// Check whether the specified leader has enough blames (that is, f+1 non-votes in round r+2) to be
     /// directly skipped.
-    fn enough_leader_blame(&self, voting_round: RoundNumber, leader: AuthorityIndex, leader_block: &Data<StatementBlock>) -> bool {
-        let voting_blocks = self.block_store.get_blocks_by_round(voting_round);
+    fn enough_leader_blame(&self, leader_round: RoundNumber, leader: AuthorityIndex) -> bool {
+        let blocks_r1 = self.block_store.get_blocks_by_round(leader_round+1);
+    
+        let anti_leader_digests: HashSet<_> = blocks_r1
+            .iter()
+            .filter(|block| block.includes().iter().all(|parent| parent.authority != leader))
+            .map(|block| block.reference())
+            .collect();
 
+        if anti_leader_digests.is_empty() {
+            return false;
+        }
+        
+        let blocks_r2 = self.block_store.get_blocks_by_round(leader_round + 2);
         let mut blame_stake_aggregator = StakeAggregator::<QuorumThreshold>::new();
-        for voting_block in &voting_blocks {
-            let voter = voting_block.reference().authority;
-            if !self.block_store.linked(voting_block, leader_block) {
-                tracing::trace!(
-                    "[{self}] {voting_block:?} is a blame for leader {}",
-                    format_authority_round(leader, voting_round - 2)
-                    );
+
+        for block_r2 in &blocks_r2 {
+            let references_only_anti_leader_blocks = block_r2
+                .includes()
+                .iter()
+                .all(|parent| anti_leader_digests.contains(parent));
+            
+            if references_only_anti_leader_blocks {
+                let voter = block_r2.reference().authority;
                 if blame_stake_aggregator.add(voter, &self.committee) {
-                    return true; // A quorum of blame has been reached
+                    return true;
                 }
             }
         }
+
         false
+
     }
 
     /// Check whether the specified leader has enough support (that is, f+1 blocks)
@@ -323,26 +338,24 @@ impl BaseCommitter {
     ) -> LeaderStatus {
         // Check whether the leader has enough blame. That is, whether there are 2f+1 non-votes
         // for that leader (which ensure there will never be a certificate for that leader).
-        let voting_round = leader_round + 2;
-        let leader_blocks = self
-            .block_store
-            .get_blocks_at_authority_round(leader, leader_round);
-        debug_assert!(leader_blocks.len() <= 1, "No Byzantine behavior expected");
-
-
-        if let Some(leader_block) = leader_blocks.first() {
-            // A leader block was found, so now we check for blame.
-            if self.enough_leader_blame(voting_round, leader_round, leader_block) {
-                // If there's enough blame, we return Skip and exit the function.
-                return LeaderStatus::Skip(leader, leader_round);
-            }
+        let voting_round = leader_round + 1;
+        
+        // A leader block was found, so now we check for blame.
+        if self.enough_leader_blame(voting_round, leader) {
+            // If there's enough blame, we return Skip and exit the function.
+            return LeaderStatus::Skip(leader, leader_round);
         }
+        
 
         // Check whether the leader(s) has enough support. That is, whether there are 2f+1
         // certificates over the leader. Note that there could be more than one leader block
         // (created by Byzantine leaders).
         let wave = self.wave_number(leader_round);
         let decision_round = self.decision_round(wave);
+        let leader_blocks = self
+            .block_store
+            .get_blocks_at_authority_round(leader, leader_round);
+        debug_assert!(leader_blocks.len() <= 1, "No Byzantine behavior expected");
         
         let mut leaders_with_enough_support: Vec<_> = leader_blocks
             .into_iter()
