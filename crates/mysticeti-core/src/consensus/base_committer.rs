@@ -248,14 +248,16 @@ impl BaseCommitter {
             .filter(|block| block.includes().iter().all(|parent| parent.authority != leader))
             .map(|block| block.reference())
             .collect();
-
+        tracing::debug!("R1 blocks {blocks_r1:?}");
         if anti_leader_digests.is_empty() {
             return false;
         }
+
+        tracing::debug!("ANti leader blocks {anti_leader_digests:?}");
         
         let blocks_r2 = self.block_store.get_blocks_by_round(leader_round + 2);
         let mut blame_stake_aggregator = StakeAggregator::<QuorumThreshold>::new();
-
+        tracing::debug!("Round 2 blocks {blocks_r2:?}");
         for block_r2 in &blocks_r2 {
             let references_only_anti_leader_blocks = block_r2
                 .includes()
@@ -337,11 +339,9 @@ impl BaseCommitter {
         leader_round: RoundNumber,
     ) -> LeaderStatus {
         // Check whether the leader has enough blame. That is, whether there are 2f+1 non-votes
-        // for that leader (which ensure there will never be a certificate for that leader).
-        let voting_round = leader_round + 1;
-        
+        // for that leader (which ensure there will never be a certificate for that leader).        
         // A leader block was found, so now we check for blame.
-        if self.enough_leader_blame(voting_round, leader) {
+        if self.enough_leader_blame(leader_round, leader) {
             // If there's enough blame, we return Skip and exit the function.
             return LeaderStatus::Skip(leader, leader_round);
         }
